@@ -19,6 +19,9 @@ const execFileAsync = promisify(execFile);
 const ALL_PROJECTS = "__all__";
 const MIN_CONTENT_QUERY = 2;
 const DEBOUNCE_MS = 200;
+// Only this many rows are rendered at a time; scrolling to the bottom loads the next page.
+// Rendering all ~3.5k sessions (each with a detail pane + actions) exhausted the worker heap.
+const PAGE_SIZE = 50;
 
 async function openInClaudeDesktop(session: Session) {
   // Claude Desktop registers the `claude://` scheme; `resume` looks a session up by DESKTOP's
@@ -77,6 +80,7 @@ export default function Command() {
   const [isLoading, setIsLoading] = useState(true);
   const [project, setProject] = useState<string>(ALL_PROJECTS);
   const [showingDetail, setShowingDetail] = useState(false);
+  const [limit, setLimit] = useState(PAGE_SIZE);
 
   const [query, setQuery] = useState("");
   const [debounced, setDebounced] = useState("");
@@ -159,6 +163,13 @@ export default function Command() {
     return list;
   }, [sessions, project, q, contentHits]);
 
+  // Start back at the first page whenever the result set changes shape.
+  useEffect(() => {
+    setLimit(PAGE_SIZE);
+  }, [q, project, contentHits]);
+
+  const page = useMemo(() => visible.slice(0, limit), [visible, limit]);
+
   const hasQuery = q.length > 0;
   const detailOn = showingDetail || (hasQuery && contentHits.size > 0);
 
@@ -167,6 +178,11 @@ export default function Command() {
       isLoading={isLoading || searching}
       filtering={false}
       throttle
+      pagination={{
+        pageSize: PAGE_SIZE,
+        hasMore: limit < visible.length,
+        onLoadMore: () => setLimit((l) => l + PAGE_SIZE),
+      }}
       onSearchTextChange={setQuery}
       isShowingDetail={detailOn}
       searchBarPlaceholder="Search titles, prompts & transcript contents…"
@@ -192,7 +208,7 @@ export default function Command() {
               : "No Claude Code transcripts were found under ~/.claude/projects."
         }
       />
-      {visible.map((s) => {
+      {page.map((s) => {
         const pretty = prettyPath(s.projectPath);
         const hits = contentHits.get(s.sessionId);
 
@@ -231,7 +247,6 @@ export default function Command() {
                         await openInClaudeDesktop(s);
                         await closeMainWindow();
                       } catch (e) {
-                        debugLog(runId, `onAction: error ${String(e)}`);
                         await showToast({
                           style: Toast.Style.Failure,
                           title: "Couldn't open session",

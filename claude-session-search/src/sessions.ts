@@ -152,7 +152,16 @@ function loadDesktopIndex(): Map<string, DesktopEntry> {
     const cliId = parsed.cliSessionId;
     if (!cliId || !UUID_RE.test(cliId)) continue;
 
-    const o: DesktopEntry = { ...parsed, desktopId };
+    // Copy only the fields we use. Desktop records also carry large blobs (MCP server config,
+    // prompt snapshots, side-session notes: up to ~120 KB each), and spreading the whole record
+    // kept ~90 MB live across ~1.6k sessions, which blew the Raycast worker's heap limit.
+    const o: DesktopEntry = {
+      desktopId,
+      title: typeof parsed.title === "string" ? parsed.title : undefined,
+      titleSource: typeof parsed.titleSource === "string" ? parsed.titleSource : undefined,
+      cwd: typeof parsed.cwd === "string" ? parsed.cwd : undefined,
+      isArchived: parsed.isArchived === true,
+    };
     // A CLI session can have more than one Desktop record (e.g. a stray duplicate from the old
     // resume bug). Prefer whichever has a user-curated title; among equals, keep the latest seen.
     const existing = map.get(cliId);
