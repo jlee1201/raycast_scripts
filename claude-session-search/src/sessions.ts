@@ -50,6 +50,9 @@ export type Session = {
   archived: boolean;
   titleSource: TitleSource;
   transcriptPath: string;
+  /** Transcript size and mtime, used to tell whether the search index is stale. */
+  size: number;
+  mtimeMs: number;
 };
 
 type DesktopEntry = {
@@ -123,50 +126,72 @@ function collectDesktopFiles(dir: string, out: string[], depth = 0): void {
 
 const LOCAL_PREFIX = "local_";
 
-function loadDesktopIndex(): Map<string, DesktopEntry> {
-  const map = new Map<string, DesktopEntry>();
-  const files: string[] = [];
-  collectDesktopFiles(DESKTOP_SESSIONS_DIR, files);
-  for (const file of files) {
-    const base = path.basename(file, ".json");
-    if (!base.startsWith(LOCAL_PREFIX)) continue;
-    const desktopId = base.slice(LOCAL_PREFIX.length);
-    if (!UUID_RE.test(desktopId)) continue;
+type DesktopRecord = { cliId: string; entry: DesktopEntry };
+type CachedDesktop = { size: number; mtimeMs: number; record: DesktopRecord | null };
 
-    let raw: string;
-    try {
-      raw = fs.readFileSync(file, "utf8");
-    } catch {
-      continue;
-    }
-    let parsed: (Omit<DesktopEntry, "desktopId"> & { cliSessionId?: string }) | undefined;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      continue;
-    }
-    if (!parsed) continue;
-    // The `local_<X>.json` filename UUID is Desktop's own internal session id and can differ
-    // from the CLI id (older sessions predate a scheme change) — the authoritative link to the
-    // CLI transcript is the inner `cliSessionId` field, so key the map off that.
-    const cliId = parsed.cliSessionId;
-    if (!cliId || !UUID_RE.test(cliId)) continue;
+function parseDesktopFile(file: string): DesktopRecord | null {
+  const base = path.basename(file, ".json");
+  if (!base.startsWith(LOCAL_PREFIX)) return null;
+  const desktopId = base.slice(LOCAL_PREFIX.length);
+  if (!UUID_RE.test(desktopId)) return null;
 
-    // Copy only the fields we use. Desktop records also carry large blobs (MCP server config,
-    // prompt snapshots, side-session notes: up to ~120 KB each), and spreading the whole record
-    // kept ~90 MB live across ~1.6k sessions, which blew the Raycast worker's heap limit.
-    const o: DesktopEntry = {
+  let parsed: (Omit<DesktopEntry, "desktopId"> & { cliSessionId?: string }) | undefined;
+  try {
+    parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    return null;
+  }
+  if (!parsed) return null;
+  // The `local_<X>.json` filename UUID is Desktop's own internal session id and can differ
+  // from the CLI id (older sessions predate a scheme change) — the authoritative link to the
+  // CLI transcript is the inner `cliSessionId` field, so key the map off that.
+  const cliId = parsed.cliSessionId;
+  if (!cliId || !UUID_RE.test(cliId)) return null;
+
+  // Copy only the fields we use. Desktop records also carry large blobs (MCP server config,
+  // prompt snapshots, side-session notes: up to ~120 KB each), and spreading the whole record
+  // kept ~90 MB live across ~1.6k sessions, which blew the Raycast worker's heap limit.
+  return {
+    cliId,
+    entry: {
       desktopId,
       title: typeof parsed.title === "string" ? parsed.title : undefined,
       titleSource: typeof parsed.titleSource === "string" ? parsed.titleSource : undefined,
       cwd: typeof parsed.cwd === "string" ? parsed.cwd : undefined,
       isArchived: parsed.isArchived === true,
-    };
+    },
+  };
+}
+
+async function loadDesktopIndex(
+  previous: Record<string, CachedDesktop>,
+  next: Record<string, CachedDesktop>,
+): Promise<Map<string, DesktopEntry>> {
+  const map = new Map<string, DesktopEntry>();
+  const files: string[] = [];
+  collectDesktopFiles(DESKTOP_SESSIONS_DIR, files);
+  let n = 0;
+  for (const file of files) {
+    if (++n % YIELD_EVERY === 0) await yieldToUi();
+    let st: fs.Stats;
+    try {
+      st = fs.statSync(file);
+    } catch {
+      continue;
+    }
+    const hit = previous[file];
+    const cached =
+      hit && hit.size === st.size && hit.mtimeMs === st.mtimeMs
+        ? hit
+        : { size: st.size, mtimeMs: st.mtimeMs, record: parseDesktopFile(file) };
+    next[file] = cached;
+    if (!cached.record) continue;
+    const { cliId, entry } = cached.record;
     // A CLI session can have more than one Desktop record (e.g. a stray duplicate from the old
     // resume bug). Prefer whichever has a user-curated title; among equals, keep the latest seen.
     const existing = map.get(cliId);
-    if (existing && existing.titleSource === "user" && o.titleSource !== "user") continue;
-    map.set(cliId, o);
+    if (existing && existing.titleSource === "user" && entry.titleSource !== "user") continue;
+    map.set(cliId, entry);
   }
   return map;
 }
@@ -267,9 +292,59 @@ export function prettyPath(p: string): string {
 // Public API
 // ---------------------------------------------------------------------------
 
-export function listSessions(): Session[] {
-  const desktop = loadDesktopIndex();
-  const sessions: Session[] = [];
+type CachedTranscript = Head & { size: number; mtimeMs: number; lastMsgMs: number };
+
+type Cache = {
+  version: number;
+  sessions: Session[];
+  transcripts: Record<string, CachedTranscript>;
+  desktop: Record<string, CachedDesktop>;
+};
+
+/** Bump when the shape or meaning of anything in the cache changes. */
+const CACHE_VERSION = 1;
+const YIELD_EVERY = 200;
+
+function yieldToUi(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+function readCache(cacheFile: string): Cache | null {
+  try {
+    const c = JSON.parse(fs.readFileSync(cacheFile, "utf8")) as Cache;
+    return c.version === CACHE_VERSION ? c : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The list as of the last refresh, for showing immediately on open. */
+export function loadCachedSessions(cacheFile: string): Session[] | null {
+  return readCache(cacheFile)?.sessions ?? null;
+}
+
+function readTranscript(file: string, size: number, mtimeMs: number): CachedTranscript {
+  const headText = readSlice(file, HEAD_BYTES, false);
+  const head = parseTranscriptHead(headText);
+  // Last message time: from the tail (or the head, if the file is small enough that the
+  // head already contains the whole thing). Falls back to mtime only when no timestamp parses.
+  const tailText = size > HEAD_BYTES ? readSlice(file, TAIL_BYTES, true) : headText;
+  return {
+    cwd: head.cwd,
+    gitBranch: head.gitBranch,
+    firstUserText: head.firstUserText ? oneLine(head.firstUserText, 280) : undefined,
+    size,
+    mtimeMs,
+    lastMsgMs: maxTimestampMs(tailText) ?? maxTimestampMs(headText) ?? mtimeMs,
+  };
+}
+
+/** Re-scan disk, re-reading only files whose size or mtime changed, and rewrite the cache. */
+export async function refreshSessions(cacheFile: string): Promise<Session[]> {
+  const previous = readCache(cacheFile);
+  const next: Cache = { version: CACHE_VERSION, sessions: [], transcripts: {}, desktop: {} };
+  const desktop = await loadDesktopIndex(previous?.desktop ?? {}, next.desktop);
+  const sessions = next.sessions;
 
   let projectDirs: fs.Dirent[];
   try {
@@ -278,6 +353,7 @@ export function listSessions(): Session[] {
     return sessions;
   }
 
+  let n = 0;
   for (const projectDir of projectDirs) {
     if (!projectDir.isDirectory()) continue;
     const dirPath = path.join(PROJECTS_DIR, projectDir.name);
@@ -293,6 +369,7 @@ export function listSessions(): Session[] {
       if (!file.endsWith(".jsonl")) continue;
       const sessionId = file.slice(0, -".jsonl".length);
       if (!UUID_RE.test(sessionId)) continue;
+      if (++n % YIELD_EVERY === 0) await yieldToUi();
 
       const transcriptPath = path.join(dirPath, file);
       let size = 0;
@@ -305,16 +382,12 @@ export function listSessions(): Session[] {
         continue;
       }
 
-      const headText = readSlice(transcriptPath, HEAD_BYTES, false);
-      const head = parseTranscriptHead(headText);
-
-      // Last message time: from the tail (or the head, if the file is small enough that the
-      // head already contains the whole thing). Falls back to mtime only when no timestamp parses.
-      const tailText = size > HEAD_BYTES ? readSlice(transcriptPath, TAIL_BYTES, true) : headText;
-      const lastMsgMs = maxTimestampMs(tailText) ?? maxTimestampMs(headText) ?? mtimeMs;
+      const hit = previous?.transcripts[transcriptPath];
+      const t = hit && hit.size === size && hit.mtimeMs === mtimeMs ? hit : readTranscript(transcriptPath, size, mtimeMs);
+      next.transcripts[transcriptPath] = t;
 
       const d = desktop.get(sessionId);
-      const projectPath = d?.cwd || head.cwd || decodeProjectDir(projectDir.name);
+      const projectPath = d?.cwd || t.cwd || decodeProjectDir(projectDir.name);
       const projectName = path.basename(projectPath) || projectPath;
 
       // Title priority: user-curated Desktop title → Desktop auto title → first prompt → untitled.
@@ -328,8 +401,8 @@ export function listSessions(): Session[] {
       } else if (d?.title) {
         title = d.title;
         titleSource = "auto";
-      } else if (head.firstUserText) {
-        title = oneLine(head.firstUserText);
+      } else if (t.firstUserText) {
+        title = oneLine(t.firstUserText);
         titleSource = "message";
       } else {
         title = `Untitled — ${projectName}`;
@@ -347,16 +420,23 @@ export function listSessions(): Session[] {
         projectPath,
         projectName,
         title,
-        preview: head.firstUserText ? oneLine(head.firstUserText, 280) : "",
-        lastActivity: lastMsgMs,
-        gitBranch: head.gitBranch,
+        preview: t.firstUserText ?? "",
+        lastActivity: t.lastMsgMs,
+        gitBranch: t.gitBranch,
         archived: Boolean(d?.isArchived),
         titleSource,
         transcriptPath,
+        size,
+        mtimeMs,
       });
     }
   }
 
   sessions.sort((a, b) => b.lastActivity - a.lastActivity);
+
+  fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
+  const tmp = `${cacheFile}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(next));
+  fs.renameSync(tmp, cacheFile);
   return sessions;
 }

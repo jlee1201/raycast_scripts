@@ -7,13 +7,25 @@ one in **Claude Desktop** — like the browser tab switcher, but for Claude sess
 ## What it does
 
 - Lists every Claude Code transcript under `~/.claude/projects/*/*.jsonl` (the complete,
-  resumable set — 1000s of sessions load in well under a second).
+  resumable set).
 - Shows a human-readable **title** for each, preferring Claude Desktop's own session
   title (`~/Library/Application Support/Claude/claude-code-sessions/`) and falling back
   to the first real user prompt from the transcript.
-- Search matches on title, the first prompt, project path, and git branch.
+- Search matches on title, the first prompt, project path, git branch, and (3+ characters)
+  the text of your prompts and Claude's replies. Subagent transcripts are not searched.
 - Filter by project with the dropdown in the search bar.
 - Sorted by most-recently-active first.
+
+## Speed: cache and index
+
+Both live in the extension's support folder
+(`~/Library/Application Support/com.raycast.macos/extensions/claude-session-search/`) and can
+be deleted at any time; they are rebuilt on the next open.
+
+- `sessions-cache.json`: the list is shown from this at once, then only changed files are re-read.
+- `search-index.db`: SQLite FTS5 (trigram) over the conversation text, updated after each open.
+  The first build takes a minute or two and resumes if the window is closed. It holds a copy of
+  your conversation text.
 
 ## How opening works
 
@@ -42,6 +54,7 @@ the `.jsonl` filename (a UUID), which also matches the Desktop index's `cliSessi
 ```
 npm install
 npx @raycast/api dev
+npm test
 ```
 
 Then run **Search Claude Code Sessions** from Raycast.

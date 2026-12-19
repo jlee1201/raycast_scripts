@@ -6,18 +6,22 @@ import {
   List,
   Toast,
   closeMainWindow,
+  environment,
   showToast,
 } from "@raycast/api";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { Session, listSessions, prettyPath } from "./sessions";
-import { Snippet, searchContent } from "./search";
+import path from "node:path";
+import { Session, loadCachedSessions, prettyPath, refreshSessions } from "./sessions";
+import { MIN_QUERY, Snippet, searchContent, updateIndex } from "./search";
 
 const execFileAsync = promisify(execFile);
 
 const ALL_PROJECTS = "__all__";
-const MIN_CONTENT_QUERY = 2;
+const CACHE_FILE = path.join(environment.supportPath, "sessions-cache.json");
+const INDEX_FILE = path.join(environment.supportPath, "search-index.db");
+const PROGRESS_STEP = 100;
 const DEBOUNCE_MS = 200;
 // Only this many rows are rendered at a time; scrolling to the bottom loads the next page.
 // Rendering all ~3.5k sessions (each with a detail pane + actions) exhausted the worker heap.
@@ -86,16 +90,36 @@ export default function Command() {
   const [debounced, setDebounced] = useState("");
   const [contentHits, setContentHits] = useState<Map<string, Snippet[]>>(new Map());
   const [searching, setSearching] = useState(false);
-  const rgMissingWarned = useRef(false);
+  const [indexing, setIndexing] = useState<string | null>(null);
+  const [indexVersion, setIndexVersion] = useState(0);
+  const loading = useRef(false);
 
+  // Show the cached list at once, then pick up changes on disk, then update the search index.
   const load = async () => {
+    if (loading.current) return;
+    loading.current = true;
     setIsLoading(true);
+    let step = "load sessions";
     try {
-      const all = await Promise.resolve().then(listSessions);
+      const cached = loadCachedSessions(CACHE_FILE);
+      if (cached) {
+        setSessions(cached);
+        await new Promise((resolve) => setTimeout(resolve, 50)); // let it paint
+      }
+      const all = await refreshSessions(CACHE_FILE);
       setSessions(all);
+      step = "update the search index";
+      const changed = await updateIndex(INDEX_FILE, all, (done, total) => {
+        if (total <= PROGRESS_STEP) return;
+        if (done === 1 || done % PROGRESS_STEP === 0) setIndexing(`Indexing ${done} of ${total}…`);
+        if (done % PROGRESS_STEP === 0) setIndexVersion((v) => v + 1);
+      });
+      if (changed) setIndexVersion((v) => v + 1);
     } catch (e) {
-      await showToast({ style: Toast.Style.Failure, title: "Failed to load sessions", message: String(e) });
+      await showToast({ style: Toast.Style.Failure, title: `Failed to ${step}`, message: String(e) });
     } finally {
+      loading.current = false;
+      setIndexing(null);
       setIsLoading(false);
     }
   };
@@ -104,43 +128,39 @@ export default function Command() {
     load();
   }, []);
 
-  // Debounce the search text before hitting ripgrep.
+  // Debounce the search text before querying the index.
   useEffect(() => {
     const t = setTimeout(() => setDebounced(query), DEBOUNCE_MS);
     return () => clearTimeout(t);
   }, [query]);
 
-  // Run the content search whenever the debounced query changes; abort stale runs.
+  // Run the content search whenever the query, scope, or index changes; abort stale runs.
   useEffect(() => {
     const q = debounced.trim();
-    if (q.length < MIN_CONTENT_QUERY) {
+    if (q.length < MIN_QUERY) {
       setContentHits(new Map());
       setSearching(false);
       return;
     }
     const controller = new AbortController();
     setSearching(true);
-    searchContent(q, controller.signal)
+    const ids = (sessions ?? [])
+      .filter((s) => project === ALL_PROJECTS || s.projectPath === project)
+      .map((s) => s.sessionId);
+    searchContent(INDEX_FILE, q, ids, controller.signal)
       .then((hits) => {
         if (!controller.signal.aborted) setContentHits(hits);
       })
       .catch(async (e) => {
         if (controller.signal.aborted) return;
         setContentHits(new Map());
-        if (String(e).includes("ripgrep") && !rgMissingWarned.current) {
-          rgMissingWarned.current = true;
-          await showToast({
-            style: Toast.Style.Failure,
-            title: "Content search unavailable",
-            message: "ripgrep (rg) not found — searching titles/prompts only. Install with: brew install ripgrep",
-          });
-        }
+        await showToast({ style: Toast.Style.Failure, title: "Content search failed", message: String(e) });
       })
       .finally(() => {
         if (!controller.signal.aborted) setSearching(false);
       });
     return () => controller.abort();
-  }, [debounced]);
+  }, [debounced, project, sessions, indexVersion]);
 
   const projects = useMemo(() => {
     const counts = new Map<string, { name: string; count: number }>();
@@ -166,7 +186,7 @@ export default function Command() {
   // Start back at the first page whenever the result set changes shape.
   useEffect(() => {
     setLimit(PAGE_SIZE);
-  }, [q, project, contentHits]);
+  }, [q, project]);
 
   const page = useMemo(() => visible.slice(0, limit), [visible, limit]);
 
@@ -175,7 +195,7 @@ export default function Command() {
 
   return (
     <List
-      isLoading={isLoading || searching}
+      isLoading={isLoading || searching || indexing !== null}
       filtering={false}
       throttle
       pagination={{
@@ -185,7 +205,7 @@ export default function Command() {
       }}
       onSearchTextChange={setQuery}
       isShowingDetail={detailOn}
-      searchBarPlaceholder="Search titles, prompts & transcript contents…"
+      searchBarPlaceholder={indexing ?? "Search titles, prompts & transcript contents…"}
       searchBarAccessory={
         <List.Dropdown tooltip="Filter by project" value={project} onChange={setProject} storeValue>
           <List.Dropdown.Item title="All Projects" value={ALL_PROJECTS} icon={Icon.Folder} />
@@ -203,7 +223,9 @@ export default function Command() {
         description={
           isLoading
             ? undefined
-            : hasQuery
+            : indexing
+              ? `${indexing} Older sessions may not be searchable yet; keep this window open to finish.`
+              : hasQuery
               ? "No title, prompt, or transcript content matched."
               : "No Claude Code transcripts were found under ~/.claude/projects."
         }
